@@ -25,6 +25,12 @@
     ['Autodesk', '#adsk-eprivacy-continue-btn'],
     ['Chefcookie', '.chefcookie__button--accept']
   ];
+  // When a CMP offers no accept-all, press its own minimal-cookies option so
+  // the banner still dies. These buttons only ever reduce consent, never add it.
+  const knownMinimal = [
+    ['OneTrust (necessary only)', '#onetrust-reject-all-handler'],
+    ['Cookiebot (decline)', '#CybotCookiebotDialogBodyButtonDecline']
+  ];
   // Curated accept-all workflows translated from Consent-O-Matic preference
   // workflows (MIT, see THIRD_PARTY_NOTICES.md). Each entry: detect the CMP,
   // open its options, switch every consent toggle ON, save. Steps only ever
@@ -81,6 +87,13 @@
   const bannerHint = /cookie|consent|privacy|gdpr|ccpa|tracking|cmp|onetrust|osano|termly|didomi|cybot|truste|qc-cmp|cky|wt-cli/i;
   const acceptText = /^(?:accept(?: all(?: cookies)?)?|allow all(?: cookies)?|agree(?: to all)?|i agree|accept and continue|allow cookies|accept all & close|yes, i (?:agree|accept)|got it)$/i;
   const rejectHint = /reject|decline|deny|necessary only|essential only|settings|manage|customi[sz]e/i;
+  const minimalText = /^(?:necessary cookies only|essential cookies only|(?:only )?(?:necessary|essential)(?: cookies)?|reject all(?: cookies)?|decline all(?: cookies)?|deny all(?: cookies)?|refuse(?: all)?(?: cookies)?)$/i;
+  // Notice bars (privacy/terms/cookie notices with no accept button) get their
+  // own close control pressed. The hint deliberately skips the bare word
+  // "privacy" so a newsletter modal's "privacy policy" fine print is not enough.
+  const noticeHint = /cookie|consent|privacy rights|privacy notice|terms of use|gdpr|ccpa|do not sell|your privacy choices/i;
+  const closeLabel = /close|dismiss/i;
+  const closeGlyph = /^[×✕✖✗⨯╳]$/;
   const tried = new WeakSet();
   let timer = 0, observer, attempts = 0;
   const visible = (el) => {
@@ -91,6 +104,9 @@
   // Count a banner only after its accept control has visibly gone away.
   // This is an observed dismissal, not proof of saved consent or cookies set.
   const confirmed = new WeakSet();
+  // One banner cluster can re-render its buttons while dying; count the
+  // dismissal once per page per 30s, not once per replaced element.
+  let lastGoneAt = 0;
   const stillRendered = (el) => {
     if (!el.isConnected) return false;
     const box=el.getBoundingClientRect(), style=getComputedStyle(el);
@@ -104,7 +120,16 @@
       await sleep(1300);
       if (stillRendered(el)) return;
     }
+    if (Date.now() - lastGoneAt < 30000) return;
+    lastGoneAt = Date.now();
     chrome.runtime.sendMessage({ type: 'LEC_BANNER_GONE' }, () => { void chrome.runtime.lastError; });
+  };
+  const inConsentContainer = (el) => {
+    let container = el.parentElement;
+    for (let depth = 0; container && depth < 5; depth++, container = container.parentElement) {
+      if (bannerHint.test([container.id, container.className, container.getAttribute('role'), container.getAttribute('aria-label')].join(' '))) return true;
+    }
+    return false;
   };
   const click = (el, cmp) => {
     if (tried.has(el) || !visible(el) || el.closest('[data-letemcookie-manual]')) return false;
@@ -139,11 +164,49 @@
       const el = nodes[i];
       const text = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
       if (!acceptText.test(text) || rejectHint.test(text)) continue;
-      let container = el.parentElement, matched = false;
-      for (let depth = 0; container && depth < 5; depth++, container = container.parentElement) {
-        if (bannerHint.test([container.id, container.className, container.getAttribute('role'), container.getAttribute('aria-label')].join(' '))) { matched = true; break; }
+      if (inConsentContainer(el) && click(el, 'generic')) return;
+    }
+    // No accept-all exists on this page: fall back to the minimal-cookies
+    // option inside a consent container, so the banner dies without opting in.
+    for (const [cmp, selector] of knownMinimal) {
+      for (const el of document.querySelectorAll(selector)) {
+        if (click(el, cmp)) return;
       }
-      if (matched && click(el, 'generic')) return;
+    }
+    for (let i = 0; i < Math.min(nodes.length, 400); i++) {
+      const el = nodes[i];
+      const text = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
+      if (!minimalText.test(text)) continue;
+      if (inConsentContainer(el) && click(el, 'minimal')) return;
+    }
+    // Last: X-closable notice bars (privacy/terms/cookie notices that offer no
+    // accept button at all). Only small fixed/sticky bars with a real close
+    // control qualify; newsletter modals and dialogs stay untouched.
+    closeNotice();
+  }
+  function closeNotice() {
+    const bars = document.querySelectorAll('[role="dialog"], [role="alertdialog"], aside, section, footer, div');
+    let checked = 0;
+    for (let i = 0; i < bars.length && checked < 150; i++) {
+      const bar = bars[i];
+      // Cheap pre-filter on attributes before paying for style/innerText reads;
+      // long pages can carry thousands of nodes ahead of the bar.
+      const attrs = [bar.id, typeof bar.className === 'string' ? bar.className : '', bar.getAttribute('role'), bar.getAttribute('aria-label')].join(' ');
+      if (!/notice|banner|legal|privacy|cookie|consent|gdpr|ccpa/i.test(attrs) && bar.getAttribute('role') !== 'alertdialog') continue;
+      checked++;
+      const style = getComputedStyle(bar);
+      if (style.position !== 'fixed' && style.position !== 'sticky') continue;
+      if (!visible(bar)) continue;
+      const text = (bar.innerText || '').trim();
+      if (text.length < 15 || text.length > 800 || !noticeHint.test(text)) continue;
+      const controls = bar.querySelectorAll('button, [role="button"], a');
+      for (const control of controls) {
+        const label = (control.getAttribute('aria-label') || '').trim();
+        const titleEl = control.querySelector('title');
+        const glyph = (control.innerText || control.textContent || '').trim();
+        if (!(closeLabel.test(label) || (titleEl && closeLabel.test(titleEl.textContent)) || closeGlyph.test(glyph))) continue;
+        if (click(control, 'notice')) return;
+      }
     }
   }
   function queue() {
